@@ -112,12 +112,12 @@
     position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
     color: var(--muted); font-size: 13px; pointer-events: none;
   }
-  input[type="number"], input[type="date"], select {
+  input[type="number"], input[type="date"], input[type="email"], input[type="password"], select {
     width: 100%; height: 44px; padding: 0 40px 0 12px;
     background: var(--surface-2); border: 1px solid transparent; border-radius: 8px;
     outline: none; font-variant-numeric: tabular-nums;
   }
-  input[type="date"], select { padding-right: 12px; }
+  input[type="date"], input[type="email"], input[type="password"], select { padding-right: 12px; }
   input:focus, select:focus { border-color: var(--accent); }
   input.invalid { border-color: var(--danger); }
   .hint { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
@@ -148,6 +148,7 @@
   .club { color: var(--warn); }
   .surplus { color: var(--accent); }
 
+  [hidden] { display: none !important; }
   .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
   .btn {
     height: 42px; padding: 0 16px; border-radius: 8px; cursor: pointer;
@@ -177,6 +178,16 @@
   .h-item .load { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 6px; border-radius: 6px; font-size: 13px; }
   .h-item .load:hover { background: var(--surface-2); }
 
+  /* account */
+  .top-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .user { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; }
+  .btn.sm { height: 38px; padding: 0 12px; font-size: 14px; }
+  .login { display: grid; gap: 12px; max-width: 420px; }
+  .login .btn { justify-content: center; }
+  .notice { padding: 14px 16px; border-radius: 10px; background: var(--surface-2); font-size: 14px; }
+  .notice code { font-size: 12.5px; word-break: break-all; }
+  .import { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+
   .toast {
     position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(20px);
     background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 8px;
@@ -196,9 +207,13 @@
       </svg>
       羽球社分帳
     </div>
-    <button class="icon-btn" id="themeBtn" title="切換深色／淺色" aria-label="切換深色／淺色">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
-    </button>
+    <div class="top-actions">
+      <span class="user" id="userEmail" hidden></span>
+      <button class="btn sm" id="logoutBtn" hidden>登出</button>
+      <button class="icon-btn" id="themeBtn" title="切換深色／淺色" aria-label="切換深色／淺色">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
   </div>
 </header>
 
@@ -309,17 +324,24 @@
 
   <section class="card history" aria-labelledby="hTitle">
     <h2 id="hTitle">過去紀錄</h2>
-    <p class="sub">存在這台電腦的瀏覽器裡，換電腦或清除瀏覽資料就不見了。</p>
+    <p class="sub">存在社團的雲端資料庫，登入的幹部在任何裝置都看得到。</p>
     <div id="history"></div>
   </section>
 </main>
 
 <div class="toast" id="toast" role="status"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js"></script>
 <script>
 (function () {
   "use strict";
   var $ = function (id) { return document.getElementById(id); };
+
+  // Publishable key 本來就是公開的；資料靠 RLS 保護，只有 club_members 名單裡的帳號能讀寫。
+  var SUPABASE_URL = "https://hataacyxxtolgmkqfjud.supabase.co";
+  var SUPABASE_KEY = "sb_publishable_cXeWQBgXIvAtanGuH9oEGA_SCnMuinX";
+  var sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+
   var KEY_RULES = "badminton-split:rules";
   var KEY_HIST = "badminton-split:history";
   var KEY_THEME = "badminton-split:theme";
@@ -536,45 +558,204 @@
     }
   }
 
+  /* ---------- account & database ---------- */
+  var user = null;          // 目前登入的使用者
+  var isMember = false;     // 是否在 club_members 名單裡（讀得到 settings 就是）
+  var authState = "loading"; // loading | out | in
+  var records = [];         // 從 sessions 讀回來的紀錄
+
+  function r2(v) { return Math.round(v * 100) / 100; }
+
+  function rowToInput(row) {
+    return {
+      date: row.play_date, court: Number(row.court_fee), balls: row.ball_count, price: Number(row.ball_price),
+      members: row.members, newbies: row.newbies, rate: Number(row.discount_rate),
+      scope: row.discount_scope, step: row.round_step
+    };
+  }
+  function toRow(input, res) {
+    return {
+      play_date: input.date, court_fee: r2(input.court), ball_count: input.balls, ball_price: r2(input.price),
+      members: input.members, newbies: input.newbies, discount_rate: r2(input.rate),
+      discount_scope: input.scope, round_step: input.step,
+      total: r2(res.total), member_pay: r2(res.memberPay), newbie_pay: r2(res.newbiePay),
+      collected: r2(res.collected), club_balance: r2(res.club)
+    };
+  }
+  function dbError(err) {
+    console.error(err);
+    toast("連線失敗：" + (err && err.message ? err.message : "請稍後再試"));
+  }
+
+  function renderUser() {
+    var signedIn = !!user;
+    $("userEmail").hidden = !signedIn;
+    $("logoutBtn").hidden = !signedIn;
+    $("userEmail").textContent = signedIn ? user.email || "" : "";
+  }
+
+  function localHistory() {
+    var list = load(KEY_HIST, []);
+    return Array.isArray(list) ? list.filter(function (h) { return h && h.input && h.input.date; }) : [];
+  }
+
+  async function loadRecords() {
+    var q = await sb.from("sessions").select("*").order("play_date", { ascending: false });
+    if (q.error) { dbError(q.error); return; }
+    records = q.data || [];
+  }
+
+  function applySettings(s) {
+    $("price").value = Number(s.ball_price) > 0 ? Number(s.ball_price) : "";
+    $("rate").value = Number(s.discount_rate);
+    $("scope").value = s.discount_scope;
+    $("step").value = String(s.round_step);
+  }
+  function isDefaultSettings(s) {
+    return Number(s.ball_price) === 0 && Number(s.discount_rate) === 50 && s.discount_scope === "all" && s.round_step === 1;
+  }
+
+  var loadedFor = null;
+  async function onSession(session) {
+    user = session ? session.user : null;
+    var uid = user ? user.id : null;
+    renderUser();
+    if (uid === loadedFor && authState !== "loading") return; // token 更新之類，不用重新載入
+    loadedFor = uid;
+    isMember = false; records = [];
+    if (!user) { authState = "out"; renderHistory(); return; }
+
+    authState = "loading"; renderHistory();
+    var s = await sb.from("settings").select("*").maybeSingle();
+    if (loadedFor !== uid) return; // 載入途中登出／換人
+    authState = "in";
+    if (s.error) { dbError(s.error); renderHistory(); return; }
+    isMember = !!s.data;
+    if (isMember) {
+      // 第一次用雲端時，雲端還是預設值，就把這台電腦記住的規則帶上去
+      var local = load(KEY_RULES, null);
+      if (isDefaultSettings(s.data) && local && (local.price || local.rate)) pushSettings();
+      else { applySettings(s.data); render(); }
+      await loadRecords();
+      if (loadedFor !== uid) return;
+    }
+    renderHistory();
+  }
+
   /* ---------- history ---------- */
   function renderHistory() {
-    var list = load(KEY_HIST, []);
-    if (!Array.isArray(list) || !list.length) {
-      $("history").innerHTML = '<div class="empty">還沒有紀錄。算好之後按「存到紀錄」。</div>';
+    var box = $("history");
+    if (!sb) {
+      box.innerHTML = '<div class="empty">無法連到資料庫（Supabase 套件沒有載入），請檢查網路後重新整理。</div>';
       return;
     }
-    list.sort(function (a, b) { return (b.input.date || "").localeCompare(a.input.date || "") || b.savedAt - a.savedAt; });
-    var html = "", lastMonth = null;
-    list.forEach(function (h) {
-      var d = h.input.date || "";
-      var month = d ? Number(d.slice(0, 4)) + " 年 " + Number(d.slice(5, 7)) + " 月" : "未填日期";
+    if (authState === "loading") {
+      box.innerHTML = '<div class="empty">載入中…</div>';
+      return;
+    }
+    if (!user) {
+      box.innerHTML =
+        '<p class="sub" style="margin-bottom:12px">登入後才能查看、儲存紀錄。只算錢的話不用登入。</p>' +
+        '<form class="login" id="loginForm">' +
+        '<label class="field"><span>Email</span><input type="email" id="loginEmail" autocomplete="username" required></label>' +
+        '<label class="field"><span>密碼</span><input type="password" id="loginPass" autocomplete="current-password" required></label>' +
+        '<button class="btn primary" type="submit" id="loginBtn">登入</button>' +
+        "</form>";
+      return;
+    }
+    if (!isMember) {
+      box.innerHTML = '<div class="notice">這個帳號（' + esc(user.email || "") + '）還不在社員名單裡，看不到紀錄。' +
+        "請管理者在 Supabase 的 <code>club_members</code> 加入這個 user id：<br><code>" + esc(user.id) + "</code></div>";
+      return;
+    }
+
+    var html = "";
+    var local = localHistory();
+    if (local.length) {
+      html += '<div class="notice import"><span>這台電腦裡還有 ' + local.length + " 筆舊紀錄沒有上傳。</span>" +
+        '<button class="btn sm" id="importBtn">上傳到雲端</button></div>';
+    }
+    if (!records.length) {
+      $("history").innerHTML = html + '<div class="empty">還沒有紀錄。算好之後按「存到紀錄」。</div>';
+      return;
+    }
+    var lastMonth = null;
+    records.forEach(function (row) {
+      var d = row.play_date;
+      var month = Number(d.slice(0, 4)) + " 年 " + Number(d.slice(5, 7)) + " 月";
       if (month !== lastMonth) { html += '<div class="h-group">' + month + "</div>"; lastMonth = month; }
-      var r = h.result;
+      var N = row.members + row.newbies;
       html += '<div class="h-item">' +
-        "<div><div class=\"t\">" + esc(d ? fmtDate(d) : "—") + "　" + r.N + " 人</div>" +
-        '<div class="d">場地 ' + money(h.input.court) + "・球 " + h.input.balls + " 顆・新人 " + r.m + " 人</div></div>" +
+        "<div><div class=\"t\">" + esc(fmtDate(d)) + "　" + N + " 人</div>" +
+        '<div class="d">場地 ' + money(Number(row.court_fee)) + "・球 " + row.ball_count + " 顆・新人 " + row.newbies + " 人</div></div>" +
         '<div style="display:flex;align-items:center;gap:6px">' +
-        '<div class="r"><b>' + money(r.memberPay) + "</b><span class=\"d\">" + (r.m > 0 ? "新人 " + money(r.newbiePay) : "總 " + money(r.total)) + "</span></div>" +
-        '<button class="load" data-load="' + h.id + '" title="載入這筆">載入</button>' +
-        '<button class="x" data-del="' + h.id + '" aria-label="刪除這筆紀錄" title="刪除">' +
+        '<div class="r"><b>' + money(Number(row.member_pay)) + "</b><span class=\"d\">" +
+        (row.newbies > 0 ? "新人 " + money(Number(row.newbie_pay)) : "總 " + money(Number(row.total))) + "</span></div>" +
+        '<button class="load" data-load="' + row.id + '" title="載入這筆">載入</button>' +
+        '<button class="x" data-del="' + row.id + '" aria-label="刪除這筆紀錄" title="刪除">' +
         '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg></button>' +
         "</div></div>";
     });
-    $("history").innerHTML = html;
+    box.innerHTML = html;
   }
 
-  $("history").addEventListener("click", function (e) {
+  $("history").addEventListener("submit", async function (e) {
+    if (e.target.id !== "loginForm") return;
+    e.preventDefault();
+    var btn = $("loginBtn");
+    btn.disabled = true; btn.textContent = "登入中…";
+    var res = await sb.auth.signInWithPassword({ email: $("loginEmail").value.trim(), password: $("loginPass").value });
+    if (res.error) {
+      btn.disabled = false; btn.textContent = "登入";
+      toast(res.error.message === "Invalid login credentials" ? "Email 或密碼錯誤" : "登入失敗：" + res.error.message);
+    }
+    // 成功的話 onAuthStateChange 會接手
+  });
+
+  $("logoutBtn").addEventListener("click", async function () {
+    var res = await sb.auth.signOut();
+    if (!res.error) return; // 成功的話 onAuthStateChange 會接手
+    // 伺服器上的 session 已經不在（例如在別的分頁／裝置登出過），supabase-js 這時會回
+    // "Auth session missing!" 而且不清掉本機的登入資料，所以自己清
+    console.warn(res.error);
+    try { localStorage.removeItem("sb-" + SUPABASE_URL.split("//")[1].split(".")[0] + "-auth-token"); } catch (err) {}
+    onSession(null);
+  });
+
+  async function importLocal() {
+    var byDate = {};
+    localHistory().forEach(function (h) {
+      if (!byDate[h.input.date] || h.savedAt > byDate[h.input.date].savedAt) byDate[h.input.date] = h;
+    });
+    var rows = Object.keys(byDate).map(function (d) {
+      var h = byDate[d], res = calc(h.input);
+      return res ? toRow(h.input, res) : null;
+    }).filter(Boolean);
+    var btn = $("importBtn"); btn.disabled = true; btn.textContent = "上傳中…";
+    // 雲端已經有同一天的紀錄就保留雲端那筆
+    var q = await sb.from("sessions").upsert(rows, { onConflict: "play_date", ignoreDuplicates: true });
+    if (q.error) { dbError(q.error); btn.disabled = false; btn.textContent = "上傳到雲端"; return; }
+    try { localStorage.setItem(KEY_HIST + ":uploaded", localStorage.getItem(KEY_HIST)); localStorage.removeItem(KEY_HIST); } catch (err) {}
+    toast("已上傳舊紀錄");
+    await loadRecords();
+    renderHistory();
+  }
+
+  $("history").addEventListener("click", async function (e) {
+    if (e.target.closest("#importBtn")) { importLocal(); return; }
     var del = e.target.closest("[data-del]");
     var ld = e.target.closest("[data-load]");
-    var list = load(KEY_HIST, []);
     if (del) {
-      if (!confirm("確定要刪除這筆紀錄嗎？")) return;
-      save(KEY_HIST, list.filter(function (h) { return String(h.id) !== del.getAttribute("data-del"); }));
+      if (!confirm("確定要刪除這筆紀錄嗎？所有幹部都會看不到這筆。")) return;
+      var q = await sb.from("sessions").delete().eq("id", Number(del.getAttribute("data-del")));
+      if (q.error) { dbError(q.error); return; }
+      toast("已刪除");
+      await loadRecords();
       renderHistory();
     } else if (ld) {
-      var h = list.filter(function (x) { return String(x.id) === ld.getAttribute("data-load"); })[0];
-      if (!h) return;
-      var i = h.input;
+      var row = records.filter(function (x) { return String(x.id) === ld.getAttribute("data-load"); })[0];
+      if (!row) return;
+      var i = rowToInput(row);
       $("date").value = i.date || "";
       $("court").value = i.court || "";
       $("balls").value = i.balls || "";
@@ -590,15 +771,23 @@
     }
   });
 
-  $("saveBtn").addEventListener("click", function () {
+  $("saveBtn").addEventListener("click", async function () {
     if (!current) return;
-    var list = load(KEY_HIST, []);
-    if (!Array.isArray(list)) list = [];
-    var sameDay = currentInput.date && list.some(function (h) { return h.input.date === currentInput.date; });
-    if (sameDay && !confirm(fmtDate(currentInput.date) + " 已經有紀錄了，要覆蓋嗎？")) return;
-    if (sameDay) list = list.filter(function (h) { return h.input.date !== currentInput.date; });
-    list.push({ id: Date.now(), savedAt: Date.now(), input: currentInput, result: current });
-    toast(save(KEY_HIST, list) ? "已存到紀錄" : "這個瀏覽器不允許儲存");
+    if (!user || !isMember) {
+      toast(user ? "這個帳號還不在社員名單裡，不能存紀錄" : "請先在「過去紀錄」登入");
+      $("hTitle").scrollIntoView({ behavior: "smooth" });
+      return;
+    }
+    if (!currentInput.date) { toast("請先填打球日期"); return; }
+    var input = currentInput, res = current;
+    var sameDay = records.some(function (r) { return r.play_date === input.date; });
+    if (sameDay && !confirm(fmtDate(input.date) + " 已經有紀錄了，要覆蓋嗎？")) return;
+    var btn = $("saveBtn"); btn.disabled = true;
+    var q = await sb.from("sessions").upsert(toRow(input, res), { onConflict: "play_date" });
+    btn.disabled = !current;
+    if (q.error) { dbError(q.error); return; }
+    toast("已存到紀錄");
+    await loadRecords();
     renderHistory();
   });
 
@@ -631,18 +820,40 @@
     if (rules.scope) $("scope").value = rules.scope;
     if (rules.step) $("step").value = String(rules.step);
   }
+  var settingsTimer = null;
   function saveRules() {
     save(KEY_RULES, { price: $("price").value, rate: $("rate").value, scope: $("scope").value, step: $("step").value });
+    if (!isMember) return;
+    clearTimeout(settingsTimer);
+    settingsTimer = setTimeout(pushSettings, 800);
+  }
+  async function pushSettings() {
+    var price = Number($("price").value || 0), rate = Number($("rate").value);
+    if (!isFinite(price) || price < 0 || !isFinite(rate) || rate < 0 || rate > 100) return; // 欄位有錯就先不存
+    var q = await sb.from("settings").update({
+      ball_price: r2(price), discount_rate: r2(rate),
+      discount_scope: $("scope").value, round_step: Number($("step").value)
+    }).eq("id", true);
+    if (q.error) dbError(q.error);
   }
 
-  document.querySelectorAll("input, select").forEach(function (el) {
-    el.addEventListener("input", function () { render(); saveRules(); });
-    el.addEventListener("change", function () { render(); saveRules(); });
+  var RULE_FIELDS = ["price", "rate", "scope", "step"];
+  document.querySelectorAll("main input, main select").forEach(function (el) {
+    var isRule = RULE_FIELDS.indexOf(el.id) >= 0;
+    el.addEventListener("input", function () { render(); if (isRule) saveRules(); });
+    el.addEventListener("change", function () { render(); if (isRule) saveRules(); });
   });
 
   $("date").value = todayISO();
   render();
   renderHistory();
+
+  if (sb) {
+    // 不要在 callback 裡直接 await Supabase 呼叫（會卡住 auth 鎖），丟到下一輪再做
+    sb.auth.onAuthStateChange(function (_event, session) {
+      setTimeout(function () { onSession(session); }, 0);
+    });
+  }
 })();
 </script>
 </body>
